@@ -58,7 +58,10 @@
 <body>
 <header class="top">
   <h1>道具接戏选片台</h1>
-  <p>按成片顺序录入镜头与素材条次，跨镜头校验道具入镜 / 离镜状态，锁定条次后即时更新全片候选。</p>
+  <p>按成片顺序录入镜头与素材条次，跨镜头校验道具入镜 / 离镜状态，锁定条次后即时更新全片候选。
+    补拍按场地排时顺序可能不同，可到
+    {% if props %}<a class="top-link" href="{{ url_for('reshoot_index', prop_id=props[0].id) }}">补拍道具排单</a>{% else %}补拍道具排单{% endif %}
+    为单件道具排两件实物的轮换复位。</p>
 </header>
 
 <main>

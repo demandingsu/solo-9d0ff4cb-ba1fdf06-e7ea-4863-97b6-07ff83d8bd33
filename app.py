@@ -22,9 +22,17 @@ from flask import (
 )
 
 from continuity import Model, Prop, Shot, Take, analyze
+from reshoot import (
+    Item,
+    ReshootInputError,
+    ReshootShot,
+    ResetRule,
+    plan_reshoot,
+)
 
 DATABASE_PATH = os.environ.get("DATABASE_PATH", os.path.join("instance", "film.db"))
 MAX_PROPS = 3
+MAX_RESHOOT_SHOTS = 40
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS props (
@@ -51,6 +59,32 @@ CREATE TABLE IF NOT EXISTS take_props (
     entry_state TEXT NOT NULL,
     exit_state TEXT NOT NULL,
     PRIMARY KEY (take_id, prop_id)
+);
+CREATE TABLE IF NOT EXISTS reshoot_shots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    prop_id INTEGER NOT NULL REFERENCES props(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    take_id INTEGER REFERENCES takes(id) ON DELETE SET NULL,
+    take_label TEXT NOT NULL DEFAULT '',
+    entry_state TEXT NOT NULL,
+    exit_state TEXT NOT NULL,
+    gap_minutes INTEGER NOT NULL DEFAULT 0,
+    position INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reshoot_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    prop_id INTEGER NOT NULL REFERENCES props(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    initial_state TEXT NOT NULL,
+    position INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reshoot_resets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    prop_id INTEGER NOT NULL REFERENCES props(id) ON DELETE CASCADE,
+    from_state TEXT NOT NULL,
+    to_state TEXT NOT NULL,
+    minutes INTEGER NOT NULL,
+    position INTEGER NOT NULL
 );
 """
 
@@ -203,6 +237,123 @@ def create_app(test_config: dict | None = None) -> Flask:
                 "VALUES (?, ?, ?, ?)",
                 (take_id, prop_id, entry, exit_state),
             )
+
+    def load_reshoot(conn: sqlite3.Connection, prop: Prop) -> dict:
+        """Load the pickup schedule configuration for one prop."""
+        item_rows = conn.execute(
+            "SELECT id, name, initial_state FROM reshoot_items "
+            "WHERE prop_id = ? ORDER BY position, id",
+            (prop.id,),
+        ).fetchall()
+        items = [
+            {
+                "id": row["id"],
+                "key": chr(ord("A") + index),
+                "name": row["name"],
+                "initial": row["initial_state"],
+            }
+            for index, row in enumerate(item_rows)
+        ]
+        reset_rows = conn.execute(
+            "SELECT id, from_state, to_state, minutes FROM reshoot_resets "
+            "WHERE prop_id = ? ORDER BY position, id",
+            (prop.id,),
+        ).fetchall()
+        resets = [
+            {
+                "id": row["id"],
+                "from": row["from_state"],
+                "to": row["to_state"],
+                "minutes": row["minutes"],
+            }
+            for row in reset_rows
+        ]
+        shot_rows = conn.execute(
+            "SELECT rs.id, rs.title, rs.take_id, rs.take_label, rs.entry_state, "
+            "rs.exit_state, rs.gap_minutes, t.label AS current_label "
+            "FROM reshoot_shots rs LEFT JOIN takes t ON t.id = rs.take_id "
+            "WHERE rs.prop_id = ? ORDER BY rs.position, rs.id",
+            (prop.id,),
+        ).fetchall()
+        shots = [
+            {
+                "id": row["id"],
+                "title": row["title"],
+                "take_id": row["take_id"],
+                # Prefer the take's current label; fall back to the label
+                # snapshotted at import time if the take was deleted.
+                "take_label": row["current_label"] or row["take_label"],
+                "entry": row["entry_state"],
+                "exit": row["exit_state"],
+                "gap": row["gap_minutes"],
+            }
+            for row in shot_rows
+        ]
+        return {"physical_items": items, "resets": resets, "shots": shots}
+
+    def current_reference(conn: sqlite3.Connection, prop: Prop) -> dict:
+        """Shots and reference takes where the prop appears in the current cut."""
+        model = load_model(conn)
+        report = analyze(model)
+        if not report["valid"]:
+            return {"valid": False, "reason": report["reason"], "shots": []}
+        takes_by_id = {
+            take.id: (shot, take)
+            for shot in model.shots
+            for take in shot.takes
+        }
+        references = []
+        for item in report["selection"]:
+            shot, take = takes_by_id[item["take_id"]]
+            pair = take.presence.get(prop.id)
+            if pair is None:
+                continue
+            references.append(
+                {
+                    "shot_id": shot.id,
+                    "shot_title": shot.title,
+                    "take_id": take.id,
+                    "take_label": take.label,
+                    "entry": pair[0],
+                    "exit": pair[1],
+                }
+            )
+        return {"valid": True, "reason": None, "shots": references}
+
+    def build_reshoot_view(prop: Prop, config: dict) -> dict:
+        report = None
+        error = None
+        if len(config["physical_items"]) == 2 and config["shots"]:
+            try:
+                report = plan_reshoot(
+                    states=prop.states,
+                    items=tuple(
+                        Item(key=item["key"], name=item["name"], initial=item["initial"])
+                        for item in config["physical_items"]
+                    ),
+                    shots=tuple(
+                        ReshootShot(
+                            shot_id=shot["id"],
+                            title=shot["title"],
+                            take_label=shot["take_label"] or "—",
+                            entry=shot["entry"],
+                            exit=shot["exit"],
+                        )
+                        for shot in config["shots"]
+                    ),
+                    resets=tuple(
+                        ResetRule(
+                            from_state=rule["from"],
+                            to_state=rule["to"],
+                            minutes=rule["minutes"],
+                        )
+                        for rule in config["resets"]
+                    ),
+                    gaps=tuple(shot["gap"] for shot in config["shots"]),
+                )
+            except ReshootInputError as exc:
+                error = str(exc)
+        return {"report": report, "error": error}
 
     def build_view(model: Model, report: dict) -> dict:
         report_by_id = {shot["shot_id"]: shot for shot in report["shots"]}
@@ -466,15 +617,292 @@ def create_app(test_config: dict | None = None) -> Flask:
     def api_analysis():
         return jsonify(analyze(load_model(get_db())))
 
+    def get_prop(conn, prop_id: int) -> Prop | None:
+        model = load_model(conn)
+        return next((prop for prop in model.props if prop.id == prop_id), None)
+
+    def reshoot_context(prop: Prop, conn) -> dict:
+        config = load_reshoot(conn, prop)
+        view = build_reshoot_view(prop, config)
+        reference = current_reference(conn, prop)
+        imported_ids = {
+            shot["take_id"] for shot in config["shots"] if shot["take_id"] is not None
+        }
+        return {
+            "prop": prop,
+            "props": load_model(conn).props,
+            "config": config,
+            "report": view["report"],
+            "reshoot_error": view["error"],
+            "reference": reference,
+            "imported_take_ids": imported_ids,
+        }
+
+    @app.get("/reshoot")
+    def reshoot_index():
+        conn = get_db()
+        model = load_model(conn)
+        if not model.props:
+            flash("先在首页登记一件道具，再来排补拍。", "error")
+            return redirect(url_for("index"))
+        raw = request.args.get("prop_id", "")
+        prop = next(
+            (p for p in model.props if str(p.id) == raw),
+            model.props[0],
+        )
+        context = reshoot_context(prop, conn)
+        if len(context["config"]["physical_items"]) != 2:
+            flash("补拍排单需要先登记两件同款实物。", "error")
+        elif not context["config"]["shots"]:
+            flash("先从当前完整选片带入道具出镜的镜头。", "error")
+        return render_template("reshoot.html", **context)
+
+    @app.post("/reshoot/<int:prop_id>/import")
+    def reshoot_import(prop_id: int):
+        conn = get_db()
+        prop = get_prop(conn, prop_id)
+        if prop is None:
+            flash("道具不存在。", "error")
+            return redirect(url_for("reshoot_index"))
+        reference = current_reference(conn, prop)
+        if not reference["valid"]:
+            flash(
+                "当前完整选片无解，无法带入参考镜头。"
+                + (f"原因：{reference['reason']}" if reference["reason"] else ""),
+                "error",
+            )
+            return redirect(url_for("reshoot_index", prop_id=prop_id))
+        if not reference["shots"]:
+            flash(f"当前完整选片里「{prop.name}」不出镜，没有可带入的镜头。", "error")
+            return redirect(url_for("reshoot_index", prop_id=prop_id))
+        if len(reference["shots"]) > MAX_RESHOOT_SHOTS:
+            flash(
+                f"「{prop.name}」出镜镜头超过 {MAX_RESHOOT_SHOTS} 个，无法排单。",
+                "error",
+            )
+            return redirect(url_for("reshoot_index", prop_id=prop_id))
+        with transaction() as tx:
+            tx.execute("DELETE FROM reshoot_shots WHERE prop_id = ?", (prop_id,))
+            for position, shot in enumerate(reference["shots"], start=1):
+                tx.execute(
+                    "INSERT INTO reshoot_shots "
+                    "(prop_id, title, take_id, take_label, entry_state, exit_state, "
+                    "gap_minutes, position) VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
+                    (
+                        prop_id,
+                        shot["shot_title"],
+                        shot["take_id"],
+                        shot["take_label"],
+                        shot["entry"],
+                        shot["exit"],
+                        position,
+                    ),
+                )
+        flash(
+            f"已带入「{prop.name}」在当前完整选片中的 {len(reference['shots'])} 个出镜镜头。",
+            "ok",
+        )
+        return redirect(url_for("reshoot_index", prop_id=prop_id))
+
+    @app.post("/reshoot/<int:prop_id>/items")
+    def reshoot_save_items(prop_id: int):
+        conn = get_db()
+        prop = get_prop(conn, prop_id)
+        if prop is None:
+            flash("道具不存在。", "error")
+            return redirect(url_for("reshoot_index"))
+        names = [(request.form.get(f"name_{key}") or "").strip() for key in "AB"]
+        initials = [request.form.get(f"initial_{key}") or "" for key in "AB"]
+        if not all(names):
+            flash("两件实物的名称都要填写。", "error")
+        elif len(set(names)) != 2:
+            flash("两件实物的名称不能相同，否则容易被误拿。", "error")
+        elif any(state not in prop.states for state in initials):
+            flash(f"初始状态必须是「{prop.name}」已登记的状态。", "error")
+        else:
+            with transaction() as tx:
+                tx.execute("DELETE FROM reshoot_items WHERE prop_id = ?", (prop_id,))
+                for position, (name, initial) in enumerate(
+                    zip(names, initials), start=1
+                ):
+                    tx.execute(
+                        "INSERT INTO reshoot_items "
+                        "(prop_id, name, initial_state, position) VALUES (?, ?, ?, ?)",
+                        (prop_id, name, initial, position),
+                    )
+            flash("已保存两件同款实物的初始状态。", "ok")
+        return redirect(url_for("reshoot_index", prop_id=prop_id))
+
+    @app.post("/reshoot/<int:prop_id>/resets")
+    def reshoot_add_reset(prop_id: int):
+        conn = get_db()
+        prop = get_prop(conn, prop_id)
+        if prop is None:
+            flash("道具不存在。", "error")
+            return redirect(url_for("reshoot_index"))
+        from_state = request.form.get("from_state", "")
+        to_state = request.form.get("to_state", "")
+        raw_minutes = (request.form.get("minutes") or "").strip()
+        try:
+            minutes = int(raw_minutes)
+        except ValueError:
+            minutes = -1
+        if from_state not in prop.states or to_state not in prop.states:
+            flash("复位规则的起止状态必须是已登记状态。", "error")
+        elif from_state == to_state:
+            flash("复位规则的起止状态不能相同。", "error")
+        elif minutes < 0:
+            flash("复位用时必须是非负整数分钟。", "error")
+        else:
+            with transaction() as tx:
+                position = next_position(
+                    tx, "reshoot_resets", "prop_id = ?", (prop_id,)
+                )
+                tx.execute(
+                    "INSERT INTO reshoot_resets "
+                    "(prop_id, from_state, to_state, minutes, position) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (prop_id, from_state, to_state, minutes, position),
+                )
+            flash("已添加可复位规则。", "ok")
+        return redirect(url_for("reshoot_index", prop_id=prop_id))
+
+    @app.post("/reshoot/<int:prop_id>/resets/<int:reset_id>/delete")
+    def reshoot_delete_reset(prop_id: int, reset_id: int):
+        with transaction() as tx:
+            tx.execute(
+                "DELETE FROM reshoot_resets WHERE id = ? AND prop_id = ?",
+                (reset_id, prop_id),
+            )
+            ids = [
+                row["id"]
+                for row in tx.execute(
+                    "SELECT id FROM reshoot_resets WHERE prop_id = ? "
+                    "ORDER BY position, id",
+                    (prop_id,),
+                )
+            ]
+            renumber(tx, "reshoot_resets", ids)
+        flash("已删除该复位规则。", "ok")
+        return redirect(url_for("reshoot_index", prop_id=prop_id))
+
+    @app.post("/reshoot/<int:prop_id>/gap")
+    def reshoot_save_gaps(prop_id: int):
+        conn = get_db()
+        prop = get_prop(conn, prop_id)
+        if prop is None:
+            flash("道具不存在。", "error")
+            return redirect(url_for("reshoot_index"))
+        config = load_reshoot(conn, prop)
+        updates = {}
+        for shot in config["shots"]:
+            raw = (request.form.get(f"gap_{shot['id']}") or "").strip()
+            try:
+                minutes = int(raw)
+            except ValueError:
+                minutes = -1
+            if minutes < 0:
+                flash("空档分钟数必须是非负整数。", "error")
+                return redirect(url_for("reshoot_index", prop_id=prop_id))
+            updates[shot["id"]] = minutes
+        with transaction() as tx:
+            for shot_id, minutes in updates.items():
+                tx.execute(
+                    "UPDATE reshoot_shots SET gap_minutes = ? "
+                    "WHERE id = ? AND prop_id = ?",
+                    (minutes, shot_id, prop_id),
+                )
+        flash("已保存首镜前与各镜之间的可准备分钟数。", "ok")
+        return redirect(url_for("reshoot_index", prop_id=prop_id))
+
+    @app.post("/reshoot/<int:prop_id>/shots/<int:shot_id>/move")
+    def reshoot_move_shot(prop_id: int, shot_id: int):
+        direction = request.form.get("direction", "up")
+        with transaction() as tx:
+            rows = tx.execute(
+                "SELECT id, position, gap_minutes FROM reshoot_shots "
+                "WHERE prop_id = ? ORDER BY position, id",
+                (prop_id,),
+            ).fetchall()
+            ids = [row["id"] for row in rows]
+            if shot_id in ids:
+                index = ids.index(shot_id)
+                swap = index - 1 if direction == "up" else index + 1
+                if 0 <= swap < len(rows):
+                    # Swap the schedule slots, not the shot contents: the shot
+                    # keeps its identity (and an open browser form still points
+                    # at the same shot), while the gap minutes stay with the
+                    # slot in the day. Positions are renumbered 1..n.
+                    order = list(ids)
+                    order[index], order[swap] = order[swap], order[index]
+                    slot_gaps = [row["gap_minutes"] for row in rows]
+                    for position, (target_id, gap) in enumerate(
+                        zip(order, slot_gaps), start=1
+                    ):
+                        tx.execute(
+                            "UPDATE reshoot_shots SET position = ?, gap_minutes = ? "
+                            "WHERE id = ?",
+                            (position, gap, target_id),
+                        )
+        flash("已按通告调整补拍镜头顺序。", "ok")
+        return redirect(url_for("reshoot_index", prop_id=prop_id))
+
+    @app.post("/reshoot/<int:prop_id>/shots/<int:shot_id>/delete")
+    def reshoot_delete_shot(prop_id: int, shot_id: int):
+        with transaction() as tx:
+            tx.execute(
+                "DELETE FROM reshoot_shots WHERE id = ? AND prop_id = ?",
+                (shot_id, prop_id),
+            )
+            ids = [
+                row["id"]
+                for row in tx.execute(
+                    "SELECT id FROM reshoot_shots WHERE prop_id = ? "
+                    "ORDER BY position, id",
+                    (prop_id,),
+                )
+            ]
+            renumber(tx, "reshoot_shots", ids)
+        flash("已从补拍排单移除该镜头。", "ok")
+        return redirect(url_for("reshoot_index", prop_id=prop_id))
+
+    @app.post("/reshoot/<int:prop_id>/clear")
+    def reshoot_clear(prop_id: int):
+        with transaction() as tx:
+            tx.execute("DELETE FROM reshoot_shots WHERE prop_id = ?", (prop_id,))
+        flash("已清空该道具的补拍排单，两件实物与复位规则保留。", "ok")
+        return redirect(url_for("reshoot_index", prop_id=prop_id))
+
+    @app.get("/api/reshoot/<int:prop_id>")
+    def api_reshoot(prop_id: int):
+        conn = get_db()
+        prop = get_prop(conn, prop_id)
+        if prop is None:
+            return jsonify({"error": "道具不存在。"}), 404
+        config = load_reshoot(conn, prop)
+        view = build_reshoot_view(prop, config)
+        return jsonify(
+            {
+                "prop": {"id": prop.id, "name": prop.name, "states": list(prop.states)},
+                "config": config,
+                "error": view["error"],
+                "report": view["report"],
+            }
+        )
+
     @app.post("/demo")
     def load_demo():
         with transaction() as tx:
+            tx.execute("DELETE FROM reshoot_resets")
+            tx.execute("DELETE FROM reshoot_items")
+            tx.execute("DELETE FROM reshoot_shots")
             tx.execute("DELETE FROM take_props")
             tx.execute("DELETE FROM takes")
             tx.execute("DELETE FROM shots")
             tx.execute("DELETE FROM props")
             tx.execute(
-                "DELETE FROM sqlite_sequence WHERE name IN ('props','shots','takes')"
+                "DELETE FROM sqlite_sequence WHERE name IN "
+                "('props','shots','takes','reshoot_shots','reshoot_items','reshoot_resets')"
             )
             tx.execute(
                 "INSERT INTO props (name, states, position) VALUES (?, ?, 1)",
@@ -511,12 +939,16 @@ def create_app(test_config: dict | None = None) -> Flask:
     @app.post("/reset")
     def reset():
         with transaction() as tx:
+            tx.execute("DELETE FROM reshoot_resets")
+            tx.execute("DELETE FROM reshoot_items")
+            tx.execute("DELETE FROM reshoot_shots")
             tx.execute("DELETE FROM take_props")
             tx.execute("DELETE FROM takes")
             tx.execute("DELETE FROM shots")
             tx.execute("DELETE FROM props")
             tx.execute(
-                "DELETE FROM sqlite_sequence WHERE name IN ('props','shots','takes')"
+                "DELETE FROM sqlite_sequence WHERE name IN "
+                "('props','shots','takes','reshoot_shots','reshoot_items','reshoot_resets')"
             )
         flash("已清空全部数据。", "ok")
         return redirect(url_for("index"))

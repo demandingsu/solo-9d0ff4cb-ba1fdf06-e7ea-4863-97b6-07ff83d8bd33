@@ -1,0 +1,288 @@
+{% macro state_select(name, states, selected, id=None) %}
+  <select {% if id %}id="{{ id }}"{% endif %} name="{{ name }}">
+    {% for state in states %}
+      <option value="{{ state }}" {% if state == selected %}selected{% endif %}>{{ state }}</option>
+    {% endfor %}
+  </select>
+{% endmacro %}
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>补拍道具排单 · {{ prop.name }}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="top">
+  <h1>补拍道具排单</h1>
+  <p>按场地把「{{ prop.name }}」的补拍镜头重排，用两件同款实物轮换，算出总复位时间最少的排法。</p>
+  <p class="small"><a class="top-link" href="{{ url_for('index') }}">← 回到选片台</a></p>
+</header>
+
+<main>
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, message in messages %}
+      <div class="flash {{ category }}">{{ message }}</div>
+    {% endfor %}
+  {% endwith %}
+
+  <section class="panel">
+    <h2>道具</h2>
+    <form class="inline-form" method="get" action="{{ url_for('reshoot_index') }}">
+      <div class="field">
+        <label for="prop_pick">要排补拍的道具</label>
+        <select id="prop_pick" name="prop_id" onchange="this.form.submit()">
+          {% for option in props %}
+            <option value="{{ option.id }}" {% if option.id == prop.id %}selected{% endif %}>
+              {{ option.name }}（{{ option.states|join(' / ') }}）
+            </option>
+          {% endfor %}
+        </select>
+      </div>
+      <noscript><button type="submit">切换</button></noscript>
+    </form>
+  </section>
+
+  <section class="panel">
+    <h2>参考镜头 <span class="count">当前完整选片里「{{ prop.name }}」出镜的镜头</span></h2>
+    {% if not reference.valid %}
+      <p class="flash error">当前完整选片无解，无法确定参考条次：{{ reference.reason }}</p>
+    {% elif not reference.shots %}
+      <p class="muted small">当前完整选片里「{{ prop.name }}」没有出镜镜头。</p>
+    {% else %}
+      <p class="muted small">
+        按成片顺序共 {{ reference.shots|length }} 个出镜镜头。带入后可在这里按场地通告重排；
+        重排不会改动成片顺序。
+      </p>
+      <div class="ref-list">
+        {% for ref in reference.shots %}
+          <span class="pair {{ 'imported' if ref.take_id in imported_take_ids }}">
+            <span class="prop-name">{{ ref.shot_title }}</span>
+            {{ ref.take_label }} · {{ ref.entry }} <span class="arrow">→</span> {{ ref.exit }}
+          </span>
+        {% endfor %}
+      </div>
+    {% endif %}
+    <div class="toolbar" style="margin-top:12px">
+      <form method="post" action="{{ url_for('reshoot_import', prop_id=prop.id) }}"
+            onsubmit="return confirm('带入会按当前完整选片重置补拍镜头列表（两件实物、复位规则与空档分钟保留），继续吗？');">
+        <button class="primary" type="submit" {% if not reference.valid or not reference.shots %}disabled{% endif %}>
+          带入参考镜头与条次
+        </button>
+      </form>
+      {% if config.shots %}
+        <form method="post" action="{{ url_for('reshoot_clear', prop_id=prop.id) }}"
+              onsubmit="return confirm('清空该道具的补拍排单？');">
+          <button type="submit" class="danger">清空排单</button>
+        </form>
+      {% endif %}
+    </div>
+    {% if config.shots and imported_take_ids and reference.valid %}
+      {% set ref_ids = reference.shots|map(attribute='take_id')|list %}
+      {% if ref_ids|sort != imported_take_ids|sort %}
+        <p class="small muted" style="margin-top:10px">提示：当前排单与最新完整选片的参考条次不完全一致，可重新带入。</p>
+      {% endif %}
+    {% endif %}
+  </section>
+
+  <section class="panel">
+    <h2>两件同款实物 <span class="count">初始状态在首镜准备空档开始前</span></h2>
+    <form method="post" action="{{ url_for('reshoot_save_items', prop_id=prop.id) }}">
+      <div class="item-grid">
+        {% for index, key in [(0, 'A'), (1, 'B')] %}
+          {% set item = config.physical_items[index] if config.physical_items|length > index else None %}
+          <div class="item-card">
+            <div class="field">
+              <label for="item_name_{{ key }}">实物 {{ key }} 名称</label>
+              <input id="item_name_{{ key }}" name="name_{{ key }}" type="text"
+                     value="{{ item.name if item else '实物 ' ~ key }}" required>
+            </div>
+            <div class="field">
+              <label for="item_initial_{{ key }}">初始状态</label>
+              {{ state_select('initial_' ~ key, prop.states, item.initial if item else prop.states[0], 'item_initial_' ~ key) }}
+            </div>
+          </div>
+        {% endfor %}
+      </div>
+      <button class="primary" type="submit" style="margin-top:12px">保存两件实物</button>
+    </form>
+  </section>
+
+  <section class="panel">
+    <h2>可复位规则 <span class="count">只有登记过的起止状态能直接复位；用时按分钟</span></h2>
+    {% if config.resets %}
+      <div class="rule-list">
+        {% for rule in config.resets %}
+          <span class="rule-chip">
+            {{ rule.from }} <span class="arrow">→</span> {{ rule.to }}
+            <span class="muted small">{{ rule.minutes }} 分钟</span>
+            <form method="post"
+                  action="{{ url_for('reshoot_delete_reset', prop_id=prop.id, reset_id=rule.id) }}">
+              <button type="submit" title="删除规则">✕</button>
+            </form>
+          </span>
+        {% endfor %}
+      </div>
+    {% else %}
+      <p class="muted small">还没有复位规则。没有规则的转换只能靠换用另一件实物绕开。</p>
+    {% endif %}
+    <form class="inline-form" method="post" action="{{ url_for('reshoot_add_reset', prop_id=prop.id) }}">
+      <div class="field">
+        <label for="reset_from">从</label>
+        {{ state_select('from_state', prop.states, prop.states[0], 'reset_from') }}
+      </div>
+      <span class="arrow">→</span>
+      <div class="field">
+        <label for="reset_to">到</label>
+        {{ state_select('to_state', prop.states, prop.states[-1], 'reset_to') }}
+      </div>
+      <div class="field">
+        <label for="reset_minutes">用时（分钟）</label>
+        <input id="reset_minutes" name="minutes" type="number" min="0" step="1" value="5" required>
+      </div>
+      <button class="primary" type="submit">添加规则</button>
+    </form>
+  </section>
+
+  <section class="panel">
+    <h2>通告顺序 <span class="count">首镜前与各镜之间的可准备分钟</span></h2>
+    {% if not config.shots %}
+      <p class="empty">还没有补拍镜头。先在上方「带入参考镜头与条次」。</p>
+    {% else %}
+      <form id="gap-form" method="post"
+            action="{{ url_for('reshoot_save_gaps', prop_id=prop.id) }}">
+        <table class="schedule-table">
+          <thead>
+            <tr>
+              <th>顺位</th>
+              <th>镜头 / 参考条次</th>
+              <th>入镜 → 离镜</th>
+              <th>空档</th>
+              <th>可准备分钟</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for shot in config.shots %}
+              <tr>
+                <td>#{{ loop.index }}</td>
+                <td>
+                  <b>{{ shot.title }}</b>
+                  <span class="muted small">{{ shot.take_label }}</span>
+                </td>
+                <td>{{ shot.entry }} <span class="arrow">→</span> {{ shot.exit }}</td>
+                <td class="muted small">
+                  {{ '首镜前' if loop.first else '距上一镜' }}
+                </td>
+                <td>
+                  <input form="gap-form" name="gap_{{ shot.id }}" type="number"
+                         min="0" step="1" value="{{ shot.gap }}"
+                         aria-label="第 {{ loop.index }} 个空档分钟数">
+                </td>
+                <td class="row-actions">
+                  <button type="submit" form="move-up-{{ shot.id }}" class="ghost"
+                          {% if loop.first %}disabled{% endif %} title="上移">↑</button>
+                  <button type="submit" form="move-down-{{ shot.id }}" class="ghost"
+                          {% if loop.last %}disabled{% endif %} title="下移">↓</button>
+                  <button type="submit" form="remove-{{ shot.id }}" class="danger"
+                          formnovalidate
+                          onclick="return confirm('从排单移除「{{ shot.title }}」？');">移除</button>
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+        <button class="primary" type="submit" style="margin-top:12px">保存空档分钟</button>
+      </form>
+      {# Separate one-button forms keep reordering from submitting (and then
+         discarding) unsaved gap minutes. #}
+      {% for shot in config.shots %}
+        <form id="move-up-{{ shot.id }}" method="post"
+              action="{{ url_for('reshoot_move_shot', prop_id=prop.id, shot_id=shot.id) }}">
+          <input type="hidden" name="direction" value="up">
+        </form>
+        <form id="move-down-{{ shot.id }}" method="post"
+              action="{{ url_for('reshoot_move_shot', prop_id=prop.id, shot_id=shot.id) }}">
+          <input type="hidden" name="direction" value="down">
+        </form>
+        <form id="remove-{{ shot.id }}" method="post"
+              action="{{ url_for('reshoot_delete_shot', prop_id=prop.id, shot_id=shot.id) }}"></form>
+      {% endfor %}
+    {% endif %}
+  </section>
+
+  {% if reshoot_error %}
+    <section class="result-banner unsolvable">
+      <h2>⚠️ 排单输入有问题</h2>
+      <p>{{ reshoot_error }}</p>
+    </section>
+  {% elif report %}
+    {% if report.feasible %}
+      <section class="result-banner solvable">
+        <h2>✅ 最少总复位时间：{{ report.total_minutes }} 分钟（{{ report.total_resets }} 次复位）</h2>
+        <p class="muted small">
+          每镜只用一件实物；每个空档内每件实物至多复位一次，两件复位用时之和不超过该空档。
+          备用件可以提前在这些空档里复位。
+        </p>
+        <div class="timeline">
+          {% for step in report.steps %}
+            <div class="timeline-shot">
+              <div class="timeline-head">
+                <span class="pos">#{{ step.index }}</span>
+                <b>{{ step.title }}</b>
+                <span class="badge selected">用 {{ step.item_name }}</span>
+              </div>
+              <div class="muted small">
+                参考条次 {{ step.take_label }} ·
+                入镜 {{ step.entry }} → 离镜 {{ step.exit }}
+              </div>
+              <div class="gap-block">
+                <div class="gap-title">
+                  {{ '首镜前' if loop.first else '上一镜之后' }} · {{ step.gap.minutes }} 分钟
+                  <span class="muted small">已用 {{ step.gap.used }} 分钟</span>
+                </div>
+                {% if step.gap.resets %}
+                  <ul class="reset-list">
+                    {% for reset in step.gap.resets %}
+                      <li>
+                        <b>{{ reset.item_name }}</b> 复位
+                        {{ reset.from }} <span class="arrow">→</span> {{ reset.to }}
+                        <span class="muted small">{{ reset.minutes }} 分钟</span>
+                      </li>
+                    {% endfor %}
+                  </ul>
+                {% else %}
+                  <div class="muted small">这个空档不复位，两件实物保持原状态。</div>
+                {% endif %}
+              </div>
+            </div>
+          {% endfor %}
+        </div>
+      </section>
+    {% else %}
+      <section class="result-banner unsolvable">
+        <h2>⚠️ 这套通告排不出来</h2>
+        <p>{{ report.reason }}</p>
+        {% if report.reachable_states %}
+          <p class="small muted">开拍前可达的两件实物状态组合：</p>
+          <ul class="small muted">
+            {% for state in report.reachable_states %}
+              <li>{% for key, value in state.items() %}{{ key }}={{ value }}{% if not loop.last %}、{% endif %}{% endfor %}</li>
+            {% endfor %}
+          </ul>
+          <p class="small muted">
+            对照上方空档分钟与复位规则，看看是否空档不够两件同时复位，或备用件没能在更早的空档提前复位。
+          </p>
+        {% endif %}
+      </section>
+    {% endif %}
+  {% elif config.shots and config.physical_items|length == 2 %}
+    <section class="result-banner unsolvable">
+      <h2>⚠️ 还不能排单</h2>
+      <p>请检查两件实物与空档设置。</p>
+    </section>
+  {% endif %}
+</main>
+</body>
+</html>
