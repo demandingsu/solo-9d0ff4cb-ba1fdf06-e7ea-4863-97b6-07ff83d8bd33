@@ -1,0 +1,269 @@
+{% macro prop_fields(prefix, props, take=None, locked_disabled=False) %}
+  <div class="editor-body">
+    <div class="inline-form">
+      <div class="field">
+        <label for="{{ prefix }}_label">条次名称</label>
+        <input id="{{ prefix }}_label" name="label" type="text"
+               value="{{ take.label if take else '' }}"
+               placeholder="如 A / B / 第 2 条">
+      </div>
+    </div>
+    {% for prop in props %}
+      {% set pair = take.presence_by_prop.get(prop.id) if take else None %}
+      <div class="prop-row">
+        <label class="prop-label">
+          <input type="checkbox" name="prop_{{ prop.id }}_present"
+                 {% if pair %}checked{% endif %}>
+          {{ prop.name }} 出镜
+        </label>
+        <div class="state-pair">
+          <label for="{{ prefix }}_{{ prop.id }}_entry">入镜</label>
+          <select id="{{ prefix }}_{{ prop.id }}_entry" name="prop_{{ prop.id }}_entry">
+            {% for state in prop.states %}
+              <option value="{{ state }}"
+                {% if pair and pair[0] == state %}selected{% endif %}>{{ state }}</option>
+            {% endfor %}
+          </select>
+          <span class="arrow">→</span>
+          <label for="{{ prefix }}_{{ prop.id }}_exit">离镜</label>
+          <select id="{{ prefix }}_{{ prop.id }}_exit" name="prop_{{ prop.id }}_exit">
+            {% for state in prop.states %}
+              <option value="{{ state }}"
+                {% if pair and pair[1] == state %}selected{% endif %}>{{ state }}</option>
+            {% endfor %}
+          </select>
+        </div>
+      </div>
+    {% endfor %}
+  </div>
+{% endmacro %}
+
+{% macro take_editor(take, props, form_action) %}
+  <details class="editor">
+    <summary>编辑素材</summary>
+    <form method="post" action="{{ form_action }}">
+      {{ prop_fields('edit_' ~ take.id, props, take) }}
+      <button class="primary" type="submit">保存素材</button>
+    </form>
+  </details>
+{% endmacro %}
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>道具接戏选片台</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="top">
+  <h1>道具接戏选片台</h1>
+  <p>按成片顺序录入镜头与素材条次，跨镜头校验道具入镜 / 离镜状态，锁定条次后即时更新全片候选。</p>
+</header>
+
+<main>
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, message in messages %}
+      <div class="flash {{ category }}">{{ message }}</div>
+    {% endfor %}
+  {% endwith %}
+
+  {% if props and report.stats.shot_count %}
+    <section class="result-banner {{ 'solvable' if report.valid else 'unsolvable' }}">
+      {% if report.valid %}
+        <h2>✅ 全片有一版接得上的选片</h2>
+        <p class="muted small">
+          共 {{ report.stats.shot_count }} 个镜头、{{ report.stats.take_count }} 条素材，
+          其中 {{ report.stats.viable_take_count }} 条可用于某套完整选片。
+        </p>
+        <div class="selection">
+          {% for item in selection %}
+            <div class="step">
+              <b>{{ loop.index }}. {{ item.shot_title }}</b>
+              {{ item.take_label }}
+            </div>
+          {% endfor %}
+        </div>
+      {% else %}
+        <h2>⚠️ 当前全片无解</h2>
+        <p>{{ report.reason or '没有能同时满足所有道具连续性的选片。' }}</p>
+        <p class="small muted">下方标红的镜头是第一次接不上的位置；可解锁或补充素材后重试。</p>
+      {% endif %}
+    </section>
+  {% endif %}
+
+  <section class="panel">
+    <h2>道具 <span class="count">最多 {{ max_props }} 件，已用 {{ props|length }} 件</span></h2>
+    {% if props %}
+      <div class="prop-list">
+        {% for prop in props %}
+          <span class="prop-chip">
+            {{ prop.name }}
+            <span class="states">{{ prop.states|join(' → ') }}</span>
+            <form method="post" action="{{ url_for('delete_prop', prop_id=prop.id) }}"
+                  onsubmit="return confirm('删除道具「{{ prop.name }}」会同时清除素材中的出镜记录，确定吗？');">
+              <button type="submit" title="删除道具">✕</button>
+            </form>
+          </span>
+        {% endfor %}
+      </div>
+    {% else %}
+      <p class="muted small">先登记要跟踪的道具和它们的可见状态，例如「杯子：满 / 半 / 空」。</p>
+    {% endif %}
+    {% if props|length < max_props %}
+      <form class="inline-form" method="post" action="{{ url_for('add_prop') }}">
+        <div class="field">
+          <label for="prop_name">道具名称</label>
+          <input id="prop_name" name="name" type="text" placeholder="杯子" required>
+        </div>
+        <div class="field">
+          <label for="prop_states">状态（用逗号分隔，按变化顺序）</label>
+          <input id="prop_states" name="states" type="text" placeholder="满, 半, 空" required>
+        </div>
+        <button class="primary" type="submit">添加道具</button>
+      </form>
+    {% endif %}
+  </section>
+
+  <section class="panel">
+    <h2>镜头与素材 <span class="count">按成片顺序排列</span></h2>
+
+    {% if not shots %}
+      <p class="empty">还没有镜头。先添加第一个镜头，再为它录入素材条次。</p>
+    {% endif %}
+
+    {% for shot in shots %}
+      <div class="shot {{ 'failing' if shot.failing }}">
+        <div class="shot-head">
+          <span class="pos">#{{ loop.index }}</span>
+          <span class="title">{{ shot.title }}</span>
+          {% if shot.selected_take_id and report.valid %}
+            {% set selected = shot.takes|selectattr('id', 'equalto', shot.selected_take_id)|first %}
+            <span class="badge selected">本版选：{{ selected.label }}</span>
+          {% endif %}
+          {% if shot.locked_take_id %}
+            {% set locked = shot.takes|selectattr('id', 'equalto', shot.locked_take_id)|first %}
+            <span class="badge locked">已锁定：{{ locked.label }}</span>
+          {% endif %}
+          {% if shot.failing %}<span class="badge not-viable">接不上</span>{% endif %}
+          <span class="spacer"></span>
+          <form method="post" action="{{ url_for('move_shot', shot_id=shot.id) }}">
+            <input type="hidden" name="direction" value="up">
+            <button type="submit" class="ghost" {% if loop.first %}disabled{% endif %}
+                    title="上移">↑</button>
+          </form>
+          <form method="post" action="{{ url_for('move_shot', shot_id=shot.id) }}">
+            <input type="hidden" name="direction" value="down">
+            <button type="submit" class="ghost" {% if loop.last %}disabled{% endif %}
+                    title="下移">↓</button>
+          </form>
+          <form method="post" action="{{ url_for('delete_shot', shot_id=shot.id) }}"
+                onsubmit="return confirm('删除镜头「{{ shot.title }}」及其全部素材？');">
+            <button type="submit" class="danger">删除镜头</button>
+          </form>
+        </div>
+
+        {% for take in shot.takes %}
+          <div class="take-block">
+            <div class="take {{ 'selected' if take.selected and report.valid }}">
+              <span class="muted small">{{ loop.index }}</span>
+              <div>
+                <div class="take-label">{{ take.label }}</div>
+                <div class="badges">
+                  {% if take.locked %}
+                    <span class="badge locked">锁定</span>
+                  {% endif %}
+                  {% if take.selected and report.valid %}
+                    <span class="badge selected">本版</span>
+                  {% endif %}
+                  {% if take.viable %}
+                    <span class="badge viable">可用于完整选片</span>
+                  {% else %}
+                    <span class="badge not-viable">不可用</span>
+                  {% endif %}
+                </div>
+              </div>
+              <div class="pairs">
+                {% if take.pairs %}
+                  {% for pair in take.pairs %}
+                    <span class="pair">
+                      <span class="prop-name">{{ pair.prop }}</span>{{ pair.entry }}
+                      <span class="arrow">→</span>{{ pair.exit }}
+                    </span>
+                  {% endfor %}
+                {% else %}
+                  <span class="muted small">无道具出镜</span>
+                {% endif %}
+              </div>
+              <div class="actions">
+                <form method="post" action="{{ url_for('toggle_lock', take_id=take.id) }}">
+                  {% if take.locked %}
+                    <button type="submit" class="unlock-btn">解锁</button>
+                  {% else %}
+                    <button type="submit" class="lock-btn">锁定</button>
+                  {% endif %}
+                </form>
+                <form method="post" action="{{ url_for('delete_take', take_id=take.id) }}"
+                      onsubmit="return confirm('删除素材「{{ take.label }}」？');">
+                  <button type="submit" class="danger">删除</button>
+                </form>
+              </div>
+            </div>
+            <div class="take-editor-wrap">
+              {{ take_editor(take, props, url_for('edit_take', take_id=take.id)) }}
+            </div>
+          </div>
+        {% endfor %}
+
+        <div class="take add-row">
+          <span></span>
+          <span class="muted small">添加素材</span>
+          <form method="post" action="{{ url_for('add_take', shot_id=shot.id) }}">
+            <div class="inline-form">
+              <input name="label" type="text" placeholder="条次名称（可留空）">
+              {% for prop in props %}
+                <label>
+                  <input type="checkbox" name="prop_{{ prop.id }}_present">
+                  {{ prop.name }}出镜
+                </label>
+                <select name="prop_{{ prop.id }}_entry" aria-label="{{ prop.name }}入镜">
+                  {% for state in prop.states %}<option>{{ state }}</option>{% endfor %}
+                </select>
+                <span class="arrow">→</span>
+                <select name="prop_{{ prop.id }}_exit" aria-label="{{ prop.name }}离镜">
+                  {% for state in prop.states %}<option>{{ state }}</option>{% endfor %}
+                </select>
+              {% endfor %}
+              <button class="primary" type="submit">＋ 添加条次</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    {% endfor %}
+
+    <form class="inline-form" method="post" action="{{ url_for('add_shot') }}">
+      <div class="field">
+        <label for="shot_title">新增镜头（按成片顺序追加）</label>
+        <input id="shot_title" name="title" type="text" placeholder="如：特写：收回杯子" required>
+      </div>
+      <button class="primary" type="submit">添加镜头</button>
+    </form>
+  </section>
+
+  <section class="panel">
+    <h2>示例与清理</h2>
+    <div class="toolbar">
+      <form method="post" action="{{ url_for('load_demo') }}"
+            onsubmit="return confirm('载入示例会清空当前全部数据，确定吗？');">
+        <button type="submit">载入示例影片</button>
+      </form>
+      <form method="post" action="{{ url_for('reset') }}"
+            onsubmit="return confirm('清空全部数据？');">
+        <button type="submit" class="danger">清空全部</button>
+      </form>
+      <span class="footer-note">示例：杯子在 #1 离镜为「半」，隔过 #2 空镜后，#3 必须以「半」入镜。</span>
+    </div>
+  </section>
+</main>
+</body>
+</html>

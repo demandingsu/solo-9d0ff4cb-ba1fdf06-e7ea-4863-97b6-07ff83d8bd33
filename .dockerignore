@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+instance/
+*.db
+*.db-wal
+*.db-shm
+.git/
+.venv/
+tests/
+README.md
